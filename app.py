@@ -1,42 +1,95 @@
 # -*- coding: utf-8 -*-
 import os
-from datetime import datetime
-from typing import List
-
-from fastapi import FastAPI, Form, Request, Depends
-from fastapi.responses import HTMLResponse, RedirectResponse
-from sqlalchemy import (Column, DateTime, Float, Integer, String, create_engine,
-                        func)
-from sqlalchemy.ext.declarative import declarative_base
-from sqlalchemy.orm import Session, sessionmaker
+import datetime
+from fastapi import FastAPI, Form, Request, Depends, HTTPException, status
+from fastapi.responses import HTMLResponse, RedirectResponse, JSONResponse
+from fastapi.security import HTTPBasic, HTTPBasicCredentials
+from sqlalchemy import (create_engine, Column, Integer, String, Float,
+                        DateTime, ForeignKey)
+from sqlalchemy.orm import sessionmaker, declarative_base, relationship
 
 # ----------------------------------------------------------------------
 # Database setup
 # ----------------------------------------------------------------------
-DATABASE_URL = "sqlite:///./data.db"
+DATABASE_URL = "sqlite:///./hair_salon.db"
 engine = create_engine(DATABASE_URL, connect_args={"check_same_thread": False})
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 Base = declarative_base()
 
 
-class Item(Base):
-    __tablename__ = "items"
+class Client(Base):
+    __tablename__ = "clients"
+    id = Column(Integer, primary_key=True, index=True)
+    name = Column(String, nullable=False)
+    phone = Column(String, nullable=False)
+    email = Column(String, nullable=False)
+    registration_date = Column(DateTime, default=datetime.datetime.utcnow)
 
+
+class Service(Base):
+    __tablename__ = "services"
     id = Column(Integer, primary_key=True, index=True)
     name = Column(String, nullable=False)
     description = Column(String, nullable=False)
     price = Column(Float, nullable=False)
-    created_at = Column(DateTime, default=datetime.utcnow)
+    duration_minutes = Column(Integer, nullable=False)
+
+
+class Appointment(Base):
+    __tablename__ = "appointments"
+    id = Column(Integer, primary_key=True, index=True)
+    client_id = Column(Integer, ForeignKey("clients.id"))
+    service_id = Column(Integer, ForeignKey("services.id"))
+    staff_id = Column(Integer, ForeignKey("staff.id"), nullable=True)
+    datetime = Column(DateTime, nullable=False)
+    status = Column(String, default="pending")  # pending, confirmed, cancelled
+    notes = Column(String, nullable=True)
+
+    client = relationship("Client")
+    service = relationship("Service")
+    staff = relationship("Staff", back_populates="appointments")
+
+
+class Staff(Base):
+    __tablename__ = "staff"
+    id = Column(Integer, primary_key=True, index=True)
+    name = Column(String, nullable=False)
+    role = Column(String, nullable=False)
+    email = Column(String, nullable=False)
+    password_hash = Column(String, nullable=False)
+
+    appointments = relationship("Appointment", back_populates="staff")
+
+
+class GalleryImage(Base):
+    __tablename__ = "gallery_images"
+    id = Column(Integer, primary_key=True, index=True)
+    service_id = Column(Integer, ForeignKey("services.id"), nullable=True)
+    url = Column(String, nullable=False)
+    description = Column(String, nullable=True)
+    upload_date = Column(DateTime, default=datetime.datetime.utcnow)
 
 
 def init_db():
     Base.metadata.create_all(bind=engine)
+    # Populate default services if table is empty
+    db = SessionLocal()
+    if db.query(Service).count() == 0:
+        default_services = [
+            Service(name="Hair Cut", description="Standard haircut", price=25.0, duration_minutes=30),
+            Service(name="Color", description="Full hair coloring", price=80.0, duration_minutes=90),
+            Service(name="Styling", description="Special occasion styling", price=45.0, duration_minutes=45),
+        ]
+        db.add_all(default_services)
+        db.commit()
+    db.close()
 
 
 # ----------------------------------------------------------------------
 # FastAPI app
 # ----------------------------------------------------------------------
 app = FastAPI()
+security = HTTPBasic()
 
 
 def get_db():
@@ -47,97 +100,207 @@ def get_db():
         db.close()
 
 
+def get_current_admin(credentials: HTTPBasicCredentials = Depends(security)):
+    admin_user = os.environ.get("ADMIN_USER", "admin")
+    admin_pass = os.environ.get("ADMIN_PASS", "admin")
+    correct_user = credentials.username == admin_user
+    correct_pass = credentials.password == admin_pass
+    if not (correct_user and correct_pass):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid credentials",
+            headers={"WWW-Authenticate": "Basic"},
+        )
+    return credentials.username
+
+
 @app.on_event("startup")
-def on_startup():
+def startup_event():
     init_db()
 
 
 # ----------------------------------------------------------------------
-# Helper to render the main page
+# Helper functions
 # ----------------------------------------------------------------------
-def render_main_page(request: Request, db: Session, message: str = "") -> HTMLResponse:
-    items: List[Item] = db.query(Item).order_by(Item.id.desc()).all()
-    total_items = len(items)
-    total_price = db.query(func.sum(Item.price)).scalar() or 0.0
+def render_home_page(db):
+    services = db.query(Service).all()
+    service_cards = ""
+    for s in services:
+        service_cards += f"""
+        <div class="col-md-4 mb-4">
+            <div class="card h-100">
+                <div class="card-body">
+                    <h5 class="card-title">{s.name}</h5>
+                    <p class="card-text">{s.description}</p>
+                    <p class="card-text"><strong>${s.price:.2f}</strong></p>
+                </div>
+            </div>
+        </div>
+        """
 
-    # Inline CSS (responsive, clean)
-    style = """
-    <style>
-    body {font-family:Arial,Helvetica,sans-serif;margin:0;padding:0;background:#f8f9fa;color:#212529;}
-    .container {max-width:960px;margin:auto;padding:20px;}
-    h1 {color:#0069d9;}
-    form {margin-bottom:20px;background:#fff;padding:15px;border-radius:5px;box-shadow:0 0 5px rgba(0,0,0,0.1);}
-    input, textarea {width:100%;padding:8px;margin:5px 0;border:1px solid #ced4da;border-radius:4px;}
-    button {background:#28a745;color:#fff;border:none;padding:10px 15px;border-radius:4px;cursor:pointer;}
-    button:hover {background:#218838;}
-    table {width:100%;border-collapse:collapse;background:#fff;}
-    th, td {padding:10px;border:1px solid #dee2e6;text-align:left;}
-    th {background:#e9ecef;}
-    .actions form {display:inline;}
-    .msg {padding:10px;background:#d4edda;color:#155724;border:1px solid #c3e6cb;border-radius:4px;margin-bottom:15px;}
-    @media (max-width:600px) {
-        table, thead, tbody, th, td, tr {display:block;}
-        th {position:absolute;top:-9999px;left:-9999px;}
-        td {border:none;position:relative;padding-left:50%;}
-        td:before {content:attr(data-label);position:absolute;left:10px;font-weight:bold;}
-    }
-    </style>
+    html_content = f"""
+    <!doctype html>
+    <html lang="en">
+    <head>
+        <meta charset="utf-8">
+        <title>Hair Salon</title>
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.2/dist/css/bootstrap.min.css" rel="stylesheet">
+        <style>
+            body {{ background-color: #f5f7fa; }}
+            .header {{ background-color: #4A90E2; color: white; padding: 1rem; }}
+            .footer {{ background-color: #333; color: #ddd; padding: 1rem; text-align: center; }}
+        </style>
+    </head>
+    <body>
+        <header class="header d-flex justify-content-between align-items-center">
+            <h1 class="h3 m-0">Hair Salon</h1>
+            <nav>
+                <a href="/" class="text-white me-3">Home</a>
+                <a href="#services" class="text-white me-3">Services</a>
+                <a href="#book" class="text-white">Book</a>
+            </nav>
+        </header>
+
+        <main class="container my-4">
+            <section class="mb-5">
+                <h2 class="mb-3">Welcome to our Salon</h2>
+                <p>We offer professional hair care services in a friendly environment.</p>
+                <button class="btn btn-primary" data-bs-toggle="modal" data-bs-target="#bookModal">Reserve Appointment</button>
+            </section>
+
+            <section id="services" class="row">
+                {service_cards}
+            </section>
+        </main>
+
+        <!-- Booking Modal -->
+        <div class="modal fade" id="bookModal" tabindex="-1" aria-labelledby="bookModalLabel" aria-hidden="true">
+          <div class="modal-dialog">
+            <div class="modal-content">
+              <form method="post" action="/book">
+                <div class="modal-header">
+                  <h5 class="modal-title" id="bookModalLabel">Book an Appointment</h5>
+                  <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+                </div>
+                <div class="modal-body">
+                  <div class="mb-3">
+                    <label for="service_id" class="form-label">Service</label>
+                    <select class="form-select" name="service_id" required>
+                      <option value="">Select a service</option>
+                      {"".join([f'<option value="{s.id}">{s.name} (${s.price:.2f})</option>' for s in services])}
+                    </select>
+                  </div>
+                  <div class="mb-3">
+                    <label class="form-label">Date</label>
+                    <input type="date" class="form-control" name="date" required>
+                  </div>
+                  <div class="mb-3">
+                    <label class="form-label">Time</label>
+                    <input type="time" class="form-control" name="time" required>
+                  </div>
+                  <div class="mb-3">
+                    <label class="form-label">Name</label>
+                    <input type="text" class="form-control" name="name" placeholder="Your name" required>
+                  </div>
+                  <div class="mb-3">
+                    <label class="form-label">Phone</label>
+                    <input type="text" class="form-control" name="phone" placeholder="Phone number" required>
+                  </div>
+                  <div class="mb-3">
+                    <label class="form-label">Email</label>
+                    <input type="email" class="form-control" name="email" placeholder="email@example.com" required>
+                  </div>
+                </div>
+                <div class="modal-footer">
+                  <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Close</button>
+                  <button type="submit" class="btn btn-primary">Confirm</button>
+                </div>
+              </form>
+            </div>
+          </div>
+        </div>
+
+        <footer class="footer">
+            <p>&copy; 2024 Hair Salon. All rights reserved.</p>
+        </footer>
+
+        <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.2/dist/js/bootstrap.bundle.min.js"></script>
+    </body>
+    </html>
     """
+    return HTMLResponse(content=html_content)
 
-    # Message block
-    msg_html = f'<div class="msg">{message}</div>' if message else ""
 
-    # Build rows
-    rows_html = ""
-    for item in items:
-        rows_html += f"""
+def render_admin_page(db):
+    appointments = db.query(Appointment).order_by(Appointment.datetime.desc()).all()
+    rows = ""
+    for a in appointments:
+        rows += f"""
         <tr>
-            <td data-label="ID">{item.id}</td>
-            <td data-label="Name">{item.name}</td>
-            <td data-label="Price">{item.price:.2f}</td>
-            <td data-label="Created">{item.created_at.strftime('%Y-%m-%d %H:%M')}</td>
-            <td data-label="Actions" class="actions">
-                <a href="/edit/{item.id}">Edit</a>
-                <form method="post" action="/delete" style="display:inline;">
-                    <input type="hidden" name="id" value="{item.id}">
-                    <button type="submit" onclick="return confirm('Delete this item?');">Delete</button>
+            <td>{a.id}</td>
+            <td>{a.client.name}</td>
+            <td>{a.service.name}</td>
+            <td>{a.datetime.strftime('%Y-%m-%d %H:%M')}</td>
+            <td>{a.status}</td>
+            <td>
+                <form method="post" action="/admin/update" class="d-inline">
+                    <input type="hidden" name="appointment_id" value="{a.id}">
+                    <select name="status" class="form-select form-select-sm d-inline w-auto">
+                        <option value="pending" {"selected" if a.status=="pending" else ""}>pending</option>
+                        <option value="confirmed" {"selected" if a.status=="confirmed" else ""}>confirmed</option>
+                        <option value="cancelled" {"selected" if a.status=="cancelled" else ""}>cancelled</option>
+                    </select>
+                    <button type="submit" class="btn btn-sm btn-primary ms-1">Update</button>
                 </form>
             </td>
         </tr>
         """
 
     html_content = f"""
-    <!DOCTYPE html>
-    <html>
+    <!doctype html>
+    <html lang="en">
     <head>
-        <title>Simple CRUD Web App</title>
-        {style}
+        <meta charset="utf-8">
+        <title>Admin - Hair Salon</title>
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.2/dist/css/bootstrap.min.css" rel="stylesheet">
+        <style>
+            body {{ background-color: #f5f7fa; }}
+            .sidebar {{ min-width: 200px; background-color: #4A90E2; color: white; height: 100vh; }}
+            .sidebar a {{ color: white; text-decoration: none; display: block; padding: 0.75rem; }}
+            .sidebar a:hover {{ background-color: #357ABD; }}
+        </style>
     </head>
     <body>
-        <div class="container">
-            <h1>Simple CRUD Web App</h1>
-            {msg_html}
-            <form method="post" action="/add">
-                <h2>Add New Item</h2>
-                <input type="text" name="name" placeholder="Name" required>
-                <textarea name="description" placeholder="Description" rows="3" required></textarea>
-                <input type="number" step="0.01" name="price" placeholder="Price" required>
-                <button type="submit">Add Item</button>
-            </form>
-
-            <h2>Items List</h2>
-            <p>Total items: {total_items} | Total price: {total_price:.2f}</p>
-            <table>
-                <thead>
-                    <tr>
-                        <th>ID</th><th>Name</th><th>Price</th><th>Created</th><th>Actions</th>
-                    </tr>
-                </thead>
-                <tbody>
-                    {rows_html if rows_html else '<tr><td colspan="5">No items yet.</td></tr>'}
-                </tbody>
-            </table>
+        <div class="d-flex">
+            <div class="sidebar p-3">
+                <h4>Admin Panel</h4>
+                <a href="/admin">Appointments</a>
+                <a href="/admin/services">Services</a>
+                <a href="/admin/gallery">Gallery</a>
+                <a href="/admin/users">Users</a>
+            </div>
+            <div class="flex-grow-1 p-4">
+                <h2>Appointments</h2>
+                <table class="table table-striped">
+                    <thead>
+                        <tr>
+                            <th>ID</th>
+                            <th>Client</th>
+                            <th>Service</th>
+                            <th>Date & Time</th>
+                            <th>Status</th>
+                            <th>Action</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        {rows}
+                    </tbody>
+                </table>
+            </div>
         </div>
+        <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.2/dist/js/bootstrap.bundle.min.js"></script>
     </body>
     </html>
     """
@@ -148,94 +311,119 @@ def render_main_page(request: Request, db: Session, message: str = "") -> HTMLRe
 # Routes
 # ----------------------------------------------------------------------
 @app.get("/", response_class=HTMLResponse)
-def read_root(request: Request, db: Session = Depends(get_db)):
-    return render_main_page(request, db)
+def read_root(request: Request, db: SessionLocal = Depends(get_db)):
+    return render_home_page(db)
 
 
-@app.post("/add")
-def add_item(
+@app.post("/book")
+def book_appointment(
+    service_id: int = Form(...),
+    date: str = Form(...),
+    time: str = Form(...),
     name: str = Form(...),
-    description: str = Form(...),
-    price: float = Form(...),
-    db: Session = Depends(get_db),
+    phone: str = Form(...),
+    email: str = Form(...),
+    db: SessionLocal = Depends(get_db),
 ):
-    new_item = Item(name=name, description=description, price=price)
-    db.add(new_item)
+    # Find or create client
+    client = db.query(Client).filter(Client.email == email).first()
+    if not client:
+        client = Client(name=name, phone=phone, email=email)
+        db.add(client)
+        db.commit()
+        db.refresh(client)
+
+    # Combine date and time
+    dt_str = f"{date} {time}"
+    appointment_dt = datetime.datetime.strptime(dt_str, "%Y-%m-%d %H:%M")
+
+    # Create appointment
+    appointment = Appointment(
+        client_id=client.id,
+        service_id=service_id,
+        datetime=appointment_dt,
+        status="pending",
+    )
+    db.add(appointment)
     db.commit()
+
+    # Placeholder for email sending (not implemented)
+    # mail_server = os.environ.get("MAIL_SERVER")
+    # ...
+
     return RedirectResponse(url="/", status_code=303)
 
 
-@app.post("/delete")
-def delete_item(id: int = Form(...), db: Session = Depends(get_db)):
-    item = db.query(Item).filter(Item.id == id).first()
-    if item:
-        db.delete(item)
-        db.commit()
-    return RedirectResponse(url="/", status_code=303)
-
-
-@app.get("/edit/{item_id}", response_class=HTMLResponse)
-def edit_item_form(item_id: int, request: Request, db: Session = Depends(get_db)):
-    item = db.query(Item).filter(Item.id == item_id).first()
-    if not item:
-        return RedirectResponse(url="/", status_code=303)
-
-    style = """
-    <style>
-    body {font-family:Arial,Helvetica,sans-serif;margin:0;padding:0;background:#f8f9fa;color:#212529;}
-    .container {max-width:600px;margin:auto;padding:20px;}
-    h1 {color:#0069d9;}
-    form {background:#fff;padding:15px;border-radius:5px;box-shadow:0 0 5px rgba(0,0,0,0.1);}
-    input, textarea {width:100%;padding:8px;margin:5px 0;border:1px solid #ced4da;border-radius:4px;}
-    button {background:#28a745;color:#fff;border:none;padding:10px 15px;border-radius:4px;cursor:pointer;}
-    button:hover {background:#218838;}
-    </style>
-    """
-
-    html_content = f"""
-    <!DOCTYPE html>
-    <html>
-    <head>
-        <title>Edit Item</title>
-        {style}
-    </head>
-    <body>
-        <div class="container">
-            <h1>Edit Item #{item.id}</h1>
-            <form method="post" action="/update">
-                <input type="hidden" name="id" value="{item.id}">
-                <input type="text" name="name" value="{item.name}" required>
-                <textarea name="description" rows="3" required>{item.description}</textarea>
-                <input type="number" step="0.01" name="price" value="{item.price}" required>
-                <button type="submit">Update Item</button>
-            </form>
-            <p><a href="/">Back to list</a></p>
-        </div>
-    </body>
-    </html>
-    """
-    return HTMLResponse(content=html_content)
-
-
-@app.post("/update")
-def update_item(
-    id: int = Form(...),
-    name: str = Form(...),
-    description: str = Form(...),
-    price: float = Form(...),
-    db: Session = Depends(get_db),
+@app.get("/admin", response_class=HTMLResponse)
+def admin_dashboard(
+    credentials: HTTPBasicCredentials = Depends(security),
+    db: SessionLocal = Depends(get_db),
 ):
-    item = db.query(Item).filter(Item.id == id).first()
-    if item:
-        item.name = name
-        item.description = description
-        item.price = price
+    get_current_admin(credentials)  # raises 401 if invalid
+    return render_admin_page(db)
+
+
+@app.post("/admin/update")
+def update_appointment_status(
+    appointment_id: int = Form(...),
+    status: str = Form(...),
+    credentials: HTTPBasicCredentials = Depends(security),
+    db: SessionLocal = Depends(get_db),
+):
+    get_current_admin(credentials)
+    appointment = db.query(Appointment).filter(Appointment.id == appointment_id).first()
+    if appointment:
+        appointment.status = status
         db.commit()
-    return RedirectResponse(url="/", status_code=303)
+    return RedirectResponse(url="/admin", status_code=303)
 
 
 # ----------------------------------------------------------------------
-# Run with uvicorn (Render will use this entrypoint)
+# Simple API endpoints (optional)
+# ----------------------------------------------------------------------
+@app.get("/services", response_class=JSONResponse)
+def list_services(db: SessionLocal = Depends(get_db)):
+    services = db.query(Service).all()
+    return [
+        {
+            "id": s.id,
+            "name": s.name,
+            "description": s.description,
+            "price": s.price,
+            "duration_minutes": s.duration_minutes,
+        }
+        for s in services
+    ]
+
+
+@app.get("/availability")
+def check_availability(service_id: int, date: str, db: SessionLocal = Depends(get_db)):
+    # Returns list of free time slots (simple implementation)
+    service = db.query(Service).filter(Service.id == service_id).first()
+    if not service:
+        raise HTTPException(status_code=404, detail="Service not found")
+    # Assume salon works 9:00 - 18:00
+    start = datetime.datetime.strptime(date, "%Y-%m-%d").replace(hour=9, minute=0)
+    end = datetime.datetime.strptime(date, "%Y-%m-%d").replace(hour=18, minute=0)
+    slot = datetime.timedelta(minutes=service.duration_minutes)
+    occupied = (
+        db.query(Appointment)
+        .filter(Appointment.service_id == service_id)
+        .filter(Appointment.datetime >= start, Appointment.datetime < end)
+        .all()
+    )
+    occupied_times = {a.datetime for a in occupied}
+    free_slots = []
+    current = start
+    while current + slot <= end:
+        if current not in occupied_times:
+            free_slots.append(current.strftime("%H:%M"))
+        current += slot
+    return {"free_slots": free_slots}
+
+
+# ----------------------------------------------------------------------
+# Run
 # ----------------------------------------------------------------------
 if __name__ == "__main__":
     import os, uvicorn
