@@ -71,8 +71,8 @@ class GalleryImage(Base):
 
 
 def init_db():
+    """Create tables and populate default services if empty."""
     Base.metadata.create_all(bind=engine)
-    # Populate default services if table is empty
     db = SessionLocal()
     if db.query(Service).count() == 0:
         default_services = [
@@ -101,11 +101,10 @@ def get_db():
 
 
 def get_current_admin(credentials: HTTPBasicCredentials = Depends(security)):
+    """Simple HTTP‑Basic auth using environment variables."""
     admin_user = os.environ.get("ADMIN_USER", "admin")
     admin_pass = os.environ.get("ADMIN_PASS", "admin")
-    correct_user = credentials.username == admin_user
-    correct_pass = credentials.password == admin_pass
-    if not (correct_user and correct_pass):
+    if credentials.username != admin_user or credentials.password != admin_pass:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid credentials",
@@ -120,7 +119,7 @@ def startup_event():
 
 
 # ----------------------------------------------------------------------
-# Helper functions
+# HTML rendering helpers
 # ----------------------------------------------------------------------
 def render_home_page(db):
     services = db.query(Service).all()
@@ -157,6 +156,7 @@ def render_home_page(db):
             <h1 class="h3 m-0">Hair Salon</h1>
             <nav>
                 <a href="/" class="text-white me-3">Home</a>
+                <a href="/history" class="text-white me-3">Our Story</a>
                 <a href="#services" class="text-white me-3">Services</a>
                 <a href="#book" class="text-white">Book</a>
             </nav>
@@ -307,12 +307,74 @@ def render_admin_page(db):
     return HTMLResponse(content=html_content)
 
 
+def render_history_page():
+    """Page that tells the story of the salon."""
+    html_content = """
+    <!doctype html>
+    <html lang="en">
+    <head>
+        <meta charset="utf-8">
+        <title>Our Story - Hair Salon</title>
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.2/dist/css/bootstrap.min.css" rel="stylesheet">
+        <style>
+            body { background-color: #f5f7fa; }
+            .header { background-color: #4A90E2; color: white; padding: 1rem; }
+            .footer { background-color: #333; color: #ddd; padding: 1rem; text-align: center; }
+            .story { max-width: 800px; margin: auto; padding: 2rem 0; }
+        </style>
+    </head>
+    <body>
+        <header class="header d-flex justify-content-between align-items-center">
+            <h1 class="h3 m-0">Hair Salon</h1>
+            <nav>
+                <a href="/" class="text-white me-3">Home</a>
+                <a href="/history" class="text-white me-3">Our Story</a>
+                <a href="/admin" class="text-white">Admin</a>
+            </nav>
+        </header>
+
+        <main class="container story">
+            <h2 class="mb-4">Our Story</h2>
+            <p>
+                Founded in 2010, our salon began as a small family‑run shop in the heart of the city.
+                With a passion for style and a dedication to quality, we quickly became known for
+                our personalized service and cutting‑edge techniques.
+            </p>
+            <p>
+                Over the years, we have expanded our team to include talented stylists, colorists,
+                and reception staff, each sharing a love for helping clients look and feel their
+                best. Our mission remains the same: to provide a welcoming environment where every
+                client receives expert care and leaves with confidence.
+            </p>
+            <p>
+                Today, we continue to innovate, offering the latest trends in hair care while
+                preserving the warm, community‑focused spirit that started it all.
+            </p>
+        </main>
+
+        <footer class="footer">
+            <p>&copy; 2024 Hair Salon. All rights reserved.</p>
+        </footer>
+
+        <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.2/dist/js/bootstrap.bundle.min.js"></script>
+    </body>
+    </html>
+    """
+    return HTMLResponse(content=html_content)
+
+
 # ----------------------------------------------------------------------
 # Routes
 # ----------------------------------------------------------------------
 @app.get("/", response_class=HTMLResponse)
 def read_root(request: Request, db: SessionLocal = Depends(get_db)):
     return render_home_page(db)
+
+
+@app.get("/history", response_class=HTMLResponse)
+def history_page():
+    return render_history_page()
 
 
 @app.post("/book")
@@ -347,10 +409,7 @@ def book_appointment(
     db.add(appointment)
     db.commit()
 
-    # Placeholder for email sending (not implemented)
-    # mail_server = os.environ.get("MAIL_SERVER")
-    # ...
-
+    # TODO: integrate email sending using environment variables (MAIL_*)
     return RedirectResponse(url="/", status_code=303)
 
 
@@ -398,14 +457,16 @@ def list_services(db: SessionLocal = Depends(get_db)):
 
 @app.get("/availability")
 def check_availability(service_id: int, date: str, db: SessionLocal = Depends(get_db)):
-    # Returns list of free time slots (simple implementation)
+    """Return free time slots for a given service on a specific date."""
     service = db.query(Service).filter(Service.id == service_id).first()
     if not service:
         raise HTTPException(status_code=404, detail="Service not found")
-    # Assume salon works 9:00 - 18:00
+
+    # Salon working hours: 09:00 – 18:00
     start = datetime.datetime.strptime(date, "%Y-%m-%d").replace(hour=9, minute=0)
     end = datetime.datetime.strptime(date, "%Y-%m-%d").replace(hour=18, minute=0)
     slot = datetime.timedelta(minutes=service.duration_minutes)
+
     occupied = (
         db.query(Appointment)
         .filter(Appointment.service_id == service_id)
@@ -426,6 +487,10 @@ def check_availability(service_id: int, date: str, db: SessionLocal = Depends(ge
 # Run
 # ----------------------------------------------------------------------
 if __name__ == "__main__":
-    import os, uvicorn
+    import uvicorn
 
-    uvicorn.run(app, host="0.0.0.0", port=int(os.environ.get("PORT", 10000)))
+    uvicorn.run(
+        app,
+        host="0.0.0.0",
+        port=int(os.environ.get("PORT", 10000)),
+    )
